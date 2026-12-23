@@ -7,7 +7,7 @@ package com.example.deskpad.core
 object AndroidKey {
     const val A = 29; const val B = 30; const val C = 31
     const val ZERO = 7
-    const val ENTER = 66; const val DEL = 67; const val TAB = 61; const val SPACE = 62
+    const val ESCAPE = 111; const val ENTER = 66; const val DEL = 67; const val TAB = 61; const val SPACE = 62
     const val DPAD_UP = 19; const val DPAD_DOWN = 20; const val DPAD_LEFT = 21; const val DPAD_RIGHT = 22
     const val SHIFT_LEFT = 59; const val CTRL_LEFT = 113; const val ALT_LEFT = 57
     const val COMMA = 55; const val PERIOD = 56; const val MINUS = 69; const val SLASH = 76
@@ -18,7 +18,7 @@ object AndroidKey {
 }
 
 enum class Modifier { CTRL, ALT, SHIFT }
-enum class NamedKey { ENTER, BACKSPACE, TAB, LEFT, RIGHT, UP, DOWN }
+enum class NamedKey { ESCAPE, ENTER, BACKSPACE, TAB, LEFT, RIGHT, UP, DOWN }
 
 /** One key transition to inject: a keycode, the meta-state in effect, and up/down. */
 data class KeyStroke(val keyCode: Int, val metaState: Int, val down: Boolean)
@@ -48,8 +48,9 @@ class KeyMapper {
     }
 
     /** A named control/navigation key → down+up strokes. */
-    fun forNamedKey(key: NamedKey): List<KeyStroke> {
+    fun forNamedKey(key: NamedKey, modifiers: Set<Modifier> = emptySet()): List<KeyStroke> {
         val code = when (key) {
+            NamedKey.ESCAPE -> AndroidKey.ESCAPE
             NamedKey.ENTER -> AndroidKey.ENTER
             NamedKey.BACKSPACE -> AndroidKey.DEL
             NamedKey.TAB -> AndroidKey.TAB
@@ -58,7 +59,13 @@ class KeyMapper {
             NamedKey.UP -> AndroidKey.DPAD_UP
             NamedKey.DOWN -> AndroidKey.DPAD_DOWN
         }
-        return listOf(KeyStroke(code, 0, down = true), KeyStroke(code, 0, down = false))
+        return forCombo(modifiers, code)
+    }
+
+    /** A character with modifiers held, e.g. Ctrl+c; null when the character has no key. */
+    fun forCharCombo(modifiers: Set<Modifier>, c: Char): List<KeyStroke>? {
+        val (code, shifted) = mapChar(c) ?: return null
+        return forCombo(if (shifted) modifiers + Modifier.SHIFT else modifiers, code)
     }
 
     /** A shortcut like Ctrl+C → modifier down(s), key down, key up, modifier up(s). */

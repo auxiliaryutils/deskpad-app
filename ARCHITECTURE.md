@@ -26,7 +26,7 @@ The code splits along a hard boundary so the interesting logic is testable witho
 
 ```
 com.example.deskpad
-├── core/                     ← pure Kotlin. NO android.* imports. 33 JUnit tests.
+├── core/                     ← pure Kotlin. NO android.* imports. 36 JUnit tests.
 │   ├── Gestures.kt           PadFrame, PadPhase, GestureAction, GestureConfig, GestureRecognizer
 │   ├── GestureRecognizer     touch-frame stream → semantic GestureActions
 │   ├── InputPipeline.kt      GestureAction → InputSink calls, gated by the lock
@@ -101,6 +101,14 @@ While DeskPad is foreground on the phone, **nothing on the desktop is input-focu
 - On-screen keys are `Button`s (they never take input focus), so clicking them doesn't steal the
   desktop field's selection. The keyboard layout mirrors Gboard (letters / `?123` / `=\<` pages).
 
+### Real key events (Android 13+)
+
+A terminal such as Termux isn't an editable node, so the approach above can't reach it. With
+`flagInputMethodEditor` the service gets an input connection to whichever app has input focus, and
+sends text and `KeyEvent`s through it. `MainActivity`'s window is `FLAG_NOT_FOCUSABLE` so that focus
+stays on the desktop. When there is no connection (or on Android 11–12), typing falls back to
+`ACTION_SET_TEXT`.
+
 ### Enter that actually submits
 
 `ACTION_IME_ENTER` returns `true` even on an unfocused field while doing nothing — a false positive.
@@ -153,7 +161,7 @@ key events); it is inert unless explicitly selected as the system keyboard.
 ## Permissions summary
 
 - **AccessibilityService** — the only meaningful permission; scoped to `canPerformGestures`,
-  `canRetrieveWindowContent`, and `flagRetrieveInteractiveWindows`, observing **no** accessibility
+  `canRetrieveWindowContent`, `flagRetrieveInteractiveWindows`, and `flagInputMethodEditor`, observing **no** accessibility
   events.
 - **No** internet, foreground service, notifications, `SYSTEM_ALERT_WINDOW`, root, or Shizuku.
 - The service and IME exports are gated by their system-only `BIND_*` signature permissions.

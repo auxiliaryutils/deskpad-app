@@ -84,7 +84,11 @@ The drag follows your finger live — press, then keep sliding, and lift to drop
    - Letters, with **Shift** and a **?123** symbols page (and a further **=\<** page).
    - **Backspace**, **Space**, and **Enter**.
    - A **Copy / Paste / Cut / All** row for quick editing.
+   - **Esc**, **Tab**, **Ctrl**, **Alt** and arrows (Android 13+). Ctrl and Alt apply to the next key;
+     arrows and Backspace repeat while held.
    - Each key gives a little pop-up preview and a haptic tap as you press it.
+
+**Terminals work too** (Android 13+): click inside Termux and type.
 
 **Enter actually sends.** In a chat box it presses Send; in a browser address bar or a search box it
 submits (Go / Search) — just like a real keyboard's Enter.
@@ -127,7 +131,7 @@ DeskPad is deliberately minimal:
 ## For developers
 
 Project layout: a framework-free `core/` package (pure Kotlin gesture/pipeline/cursor logic, covered
-by **33 JUnit unit tests**) with a thin Android layer on top — an `AccessibilityService` that
+by **36 JUnit unit tests**) with a thin Android layer on top — an `AccessibilityService` that
 dispatches gestures and draws the cursor, and an Activity hosting the trackpad + on-screen keyboard.
 No third-party runtime dependencies.
 

@@ -64,4 +64,16 @@ class KeyMapperTest {
             m.forCombo(setOf(Modifier.CTRL), AndroidKey.C),
         )
     }
+
+    @Test fun charComboHoldsModifierAroundTheKey() {
+        assertEquals(m.forCombo(setOf(Modifier.CTRL), AndroidKey.C), m.forCharCombo(setOf(Modifier.CTRL), 'c'))
+    }
+
+    @Test fun charComboIsNullForUnmappedChar() {
+        assertEquals(null, m.forCharCombo(setOf(Modifier.CTRL), 'ñ'))
+    }
+
+    @Test fun shiftTabHoldsShift() {
+        assertEquals(m.forCombo(setOf(Modifier.SHIFT), AndroidKey.TAB), m.forNamedKey(NamedKey.TAB, setOf(Modifier.SHIFT)))
+    }
 }

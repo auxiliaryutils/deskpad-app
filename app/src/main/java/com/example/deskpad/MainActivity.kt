@@ -21,6 +21,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.example.deskpad.core.Modifier
+import com.example.deskpad.core.NamedKey
 
 /**
  * Option A — full-bleed trackpad. Touches drive [DeskPadA11yService] (cursor + gestures on the
@@ -48,6 +50,8 @@ class MainActivity : Activity() {
     private var unlockHold: Runnable? = null
     private var wiredService: DeskPadA11yService? = null
     private var shiftOn = false
+    private val heldMods = mutableSetOf<Modifier>() // sticky: apply to the next key only
+    private val modKeys = mutableMapOf<Modifier, Button>()
     private var page = LETTERS // LETTERS, SYMBOLS, or MORE_SYMBOLS
     private var shiftKey: Button? = null
 
@@ -56,6 +60,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Never take focus: keys go to whichever app has it, and that must stay the desktop's.
+        window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         setContentView(buildUi())
     }
 
@@ -67,6 +73,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        service?.setSystemKeyboardHidden(false)
         wiredService?.onState = null
         wiredService = null
         handler.removeCallbacksAndMessages(null)
@@ -80,6 +87,7 @@ class MainActivity : Activity() {
             if (svc != null) {
                 touchpad.onPadFrame = { service?.submitPadFrame(it) }
                 svc.onState = { renderState(it) }
+                svc.setSystemKeyboardHidden(keyboardPanel.visibility == View.VISIBLE)
             }
         }
         if (svc == null) {
@@ -115,15 +123,66 @@ class MainActivity : Activity() {
     private fun toggleKeyboard() {
         val show = keyboardPanel.visibility != View.VISIBLE
         keyboardPanel.visibility = if (show) View.VISIBLE else View.GONE
+        service?.setSystemKeyboardHidden(show)
         if (show) refreshKbStatus()
     }
 
     private fun onKey(c: Char) {
         if (locked()) return
         val ch = if (shiftOn && c in 'a'..'z') c.uppercaseChar() else c
-        service?.typeText(ch.toString())
+        if (heldMods.isEmpty()) service?.typeText(ch.toString())
+        else service?.charCombo(heldMods.toSet(), ch)
+        clearMods()
         if (shiftOn) { shiftOn = false; refreshShift() }
-        refreshKbStatus()
+        scheduleKbStatus()
+    }
+
+    private fun currentMods(): Set<Modifier> =
+        if (shiftOn) heldMods + Modifier.SHIFT else heldMods.toSet()
+
+    private fun onNamedKey(key: NamedKey, mods: Set<Modifier> = currentMods()) {
+        if (locked()) return
+        // Plain backspace has a fallback for fields without an input connection.
+        if (key == NamedKey.BACKSPACE && mods.isEmpty()) service?.backspace()
+        else service?.namedKey(key, mods)
+        clearMods()
+        if (shiftOn) { shiftOn = false; refreshShift() }
+        scheduleKbStatus()
+    }
+
+    private fun toggleMod(m: Modifier) {
+        if (!heldMods.remove(m)) heldMods.add(m)
+        refreshMods()
+    }
+
+    private fun clearMods() { heldMods.clear(); refreshMods() }
+
+    private fun refreshMods() = modKeys.forEach { (m, b) ->
+        b.setBackgroundColor(if (m in heldMods) SHIFT_ON else 0xFF141B24.toInt())
+        b.setTextColor(if (m in heldMods) TEXT else MUTED)
+    }
+
+    /** Keys a terminal needs. Ctrl and Alt stay lit until the next key. */
+    private fun terminalRow() = row {
+        addView(specialKey("Esc", 1f) { onNamedKey(NamedKey.ESCAPE) })
+        addView(specialKey("Tab", 1f) { onNamedKey(NamedKey.TAB) })
+        for ((m, label) in listOf(Modifier.CTRL to "Ctrl", Modifier.ALT to "Alt")) {
+            val b = specialKey(label, 1f) { toggleMod(m) }
+            modKeys[m] = b
+            addView(b)
+        }
+        addView(repeatKey("←", 1f, NamedKey.LEFT))
+        addView(repeatKey("↑", 1f, NamedKey.UP))
+        addView(repeatKey("↓", 1f, NamedKey.DOWN))
+        addView(repeatKey("→", 1f, NamedKey.RIGHT))
+    }
+
+    private val kbStatusRunnable = Runnable { refreshKbStatus() }
+
+    /** Refresh the status line once typing pauses, so it never slows down keys or key repeat. */
+    private fun scheduleKbStatus() {
+        handler.removeCallbacks(kbStatusRunnable)
+        handler.postDelayed(kbStatusRunnable, KB_STATUS_MS)
     }
 
     /** Shows what the accessibility service can actually see — the key on-device signal. */
@@ -143,6 +202,7 @@ class MainActivity : Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF090D12.toInt())
+            isClickable = true // swallow touches between keys, or they reach the trackpad below
             setPadding(dp(8), dp(8), dp(8), dp(12))
             visibility = View.GONE
         }
@@ -152,6 +212,7 @@ class MainActivity : Activity() {
             setPadding(dp(6), 0, 0, dp(2))
         }
         panel.addView(kbStatus)
+        panel.addView(terminalRow())
         rowsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         panel.addView(rowsContainer)
         populateRows()
@@ -210,7 +271,7 @@ class MainActivity : Activity() {
         addView(specialKey("⏎", 1.5f) { if (!locked()) service?.enter() })
     }
 
-    private fun backspaceKey() = specialKey("⌫", 1.5f) { if (!locked()) service?.backspace() }
+    private fun backspaceKey() = repeatKey("⌫", 1.5f, NamedKey.BACKSPACE)
 
     private fun actionsRow() = row {
         addView(specialKey("Copy", 1f) { if (!locked()) service?.editAction(AccessibilityNodeInfo.ACTION_COPY) })
@@ -272,6 +333,40 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(0, WRAP, weight).apply { marginEnd = dp(3) }
         setPadding(0, dp(10), 0, dp(10))
         setOnClickListener { v -> hapticTap(v); onClick() }
+    }
+
+    /** A key that acts on press and repeats while held, keeping the modifiers it started with. */
+    private fun repeatKey(label: String, weight: Float, key: NamedKey): Button {
+        var mods = emptySet<Modifier>()
+        // Named apart from `handler` on purpose: inside the button's scope that name means
+        // View.getHandler(), a different Handler that can't cancel what this one posted.
+        val repeatHandler = handler
+        val repeat = object : Runnable {
+            override fun run() {
+                if (locked()) return
+                onNamedKey(key, mods)
+                repeatHandler.postDelayed(this, REPEAT_MS)
+            }
+        }
+        return specialKey(label, weight) {}.apply {
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.isPressed = true
+                        hapticTap(v)
+                        mods = currentMods()
+                        onNamedKey(key, mods)
+                        repeatHandler.removeCallbacks(repeat)
+                        repeatHandler.postDelayed(repeat, REPEAT_DELAY_MS)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.isPressed = false
+                        repeatHandler.removeCallbacks(repeat)
+                    }
+                }
+                true
+            }
+        }
     }
 
     private fun hapticTap(v: View) {
@@ -418,6 +513,9 @@ class MainActivity : Activity() {
     private companion object {
         const val UNLOCK_HOLD_MS = 600L
         const val POLL_MS = 1500L
+        const val REPEAT_DELAY_MS = 400L
+        const val REPEAT_MS = 50L
+        const val KB_STATUS_MS = 300L
         const val LETTERS = 0
         const val SYMBOLS = 1
         const val MORE_SYMBOLS = 2
