@@ -1,23 +1,35 @@
 package com.example.deskpad
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.InputMethod
 import android.content.Context
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import com.example.deskpad.core.Bounds
 import com.example.deskpad.core.CursorController
 import com.example.deskpad.core.DisplayInfo
 import com.example.deskpad.core.DisplayTargetResolver
 import com.example.deskpad.core.GestureRecognizer
 import com.example.deskpad.core.InputPipeline
+import com.example.deskpad.core.KeyMapper
+import com.example.deskpad.core.KeyStroke
 import com.example.deskpad.core.LockController
+import com.example.deskpad.core.Modifier
+import com.example.deskpad.core.NamedKey
 import com.example.deskpad.core.PadFrame
 
 /**
@@ -55,6 +67,11 @@ class DeskPadA11yService : AccessibilityService() {
     // re-reading the node every keystroke could drop characters). Synced when the field is clicked.
     private val buffer = StringBuilder()
     private var caret = 0
+
+    // Set when keys went through the input connection, which bypasses [buffer]: it must be re-read
+    // before the SET_TEXT fallback runs, or that would overwrite the field with old text.
+    private var bufferStale = false
+    private val keyMapper = KeyMapper()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -118,8 +135,65 @@ class DeskPadA11yService : AccessibilityService() {
     private fun currentText(n: AccessibilityNodeInfo): String =
         if (n.isShowingHintText) "" else (n.text?.toString() ?: "")
 
+    /**
+     * The input connection of the focused app (Android 13+), or null. Unlike SET_TEXT it carries real
+     * key events and works on views that aren't editable nodes, such as Termux's terminal. It follows
+     * input focus, which stays on the desktop because MainActivity's window is not focusable.
+     */
+    private fun connection(): InputMethod.AccessibilityInputConnection? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val im = inputMethod ?: return null
+        return if (im.currentInputStarted) im.currentInputConnection else null
+    }
+
+    /** Send [strokes] to the focused app. False when there is no connection to send them to. */
+    private fun sendStrokes(strokes: List<KeyStroke>): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val ic = connection() ?: return false
+        val downTime = SystemClock.uptimeMillis()
+        for (s in strokes) {
+            ic.sendKeyEvent(
+                KeyEvent(
+                    downTime, SystemClock.uptimeMillis(),
+                    if (s.down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
+                    s.keyCode, 0, withLeftBits(s.metaState),
+                    KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                    KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE,
+                    InputDevice.SOURCE_KEYBOARD,
+                )
+            )
+        }
+        bufferStale = true
+        return true
+    }
+
+    /** Real keyboards also report which side is held, and Termux only honours the left Alt bit. */
+    private fun withLeftBits(meta: Int): Int {
+        var m = meta
+        if (m and KeyEvent.META_CTRL_ON != 0) m = m or KeyEvent.META_CTRL_LEFT_ON
+        if (m and KeyEvent.META_ALT_ON != 0) m = m or KeyEvent.META_ALT_LEFT_ON
+        if (m and KeyEvent.META_SHIFT_ON != 0) m = m or KeyEvent.META_SHIFT_LEFT_ON
+        return m
+    }
+
+    /** Esc, Tab, arrows…, optionally with modifiers. Needs an input connection. */
+    fun namedKey(key: NamedKey, modifiers: Set<Modifier> = emptySet()): Boolean =
+        !lock.isLocked && sendStrokes(keyMapper.forNamedKey(key, modifiers))
+
+    /** A shortcut such as Ctrl+C. Needs an input connection. */
+    fun charCombo(modifiers: Set<Modifier>, c: Char): Boolean {
+        if (lock.isLocked) return false
+        return sendStrokes(keyMapper.forCharCombo(modifiers, c) ?: return false)
+    }
+
+    /** Keep the system keyboard from covering the desktop while DeskPad's own is open. */
+    fun setSystemKeyboardHidden(hidden: Boolean) {
+        softKeyboardController.showMode = if (hidden) SHOW_MODE_HIDDEN else SHOW_MODE_AUTO
+    }
+
     /** Load the clicked field's current text into the local buffer. */
     private fun syncBuffer() {
+        bufferStale = false
         val n = targetField()
         buffer.setLength(0)
         buffer.append(n?.let { currentText(it) } ?: "")
@@ -129,7 +203,11 @@ class DeskPadA11yService : AccessibilityService() {
     /** Insert [insert] at the caret and push the buffer to the clicked desktop field. */
     fun typeText(insert: CharSequence): Boolean {
         if (lock.isLocked) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            connection()?.let { it.commitText(insert, 1, null); bufferStale = true; return true }
+        }
         val n = targetField() ?: return false
+        if (bufferStale) syncBuffer()
         val c = caret.coerceIn(0, buffer.length)
         buffer.insert(c, insert)
         caret = c + insert.length
@@ -138,6 +216,8 @@ class DeskPadA11yService : AccessibilityService() {
 
     /** A user-facing summary of what the accessibility service can see, for on-device debugging. */
     fun keyboardDiagnostics(): String {
+        // Checked first: it's cheap, while listing every display's windows is a slow system call.
+        if (targetDisplayId != INVALID && connection() != null) return "● keyboard connected — type"
         val all = windowsOnAllDisplays
         val ids = (0 until all.size()).map { all.keyAt(it) }
         val external = ids.filter { it != Display.DEFAULT_DISPLAY }
@@ -151,7 +231,9 @@ class DeskPadA11yService : AccessibilityService() {
     /** Delete the selection, or the char before the caret. */
     fun backspace(): Boolean {
         if (lock.isLocked) return false
+        if (namedKey(NamedKey.BACKSPACE)) return true
         val n = targetField() ?: return false
+        if (bufferStale) syncBuffer()
         val c = caret.coerceIn(0, buffer.length)
         if (c > 0) { buffer.deleteCharAt(c - 1); caret = c - 1 }
         return setText(n, buffer.toString(), caret)
@@ -169,7 +251,9 @@ class DeskPadA11yService : AccessibilityService() {
      */
     fun enter(): Boolean {
         if (lock.isLocked) return false
-        val n = targetField() ?: return false
+        // Terminals declare TYPE_NULL ("just send me keys"): give them a real Enter.
+        if (isRawKeyTarget()) return namedKey(NamedKey.ENTER)
+        val n = targetField() ?: return namedKey(NamedKey.ENTER)
         // 1) A send/submit button on the field's own row (chat, search) — the most reliable submit,
         //    and it needs no input focus.
         if (clickSubmitNear(n)) { syncBuffer(); return true }
@@ -183,6 +267,17 @@ class DeskPadA11yService : AccessibilityService() {
             syncBuffer()
         }, IME_ENTER_RETRY_MS)
         return true
+    }
+
+    private fun isTermux(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || connection() == null) return false
+        return inputMethod?.currentInputEditorInfo?.packageName == TERMUX
+    }
+
+    private fun isRawKeyTarget(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || connection() == null) return false
+        val info: EditorInfo = inputMethod?.currentInputEditorInfo ?: return false
+        return info.inputType == InputType.TYPE_NULL || info.packageName == TERMUX
     }
 
     /** Click a send/submit button sitting on the same row as [field] (a chat composer / search bar). */
@@ -222,6 +317,11 @@ class DeskPadA11yService : AccessibilityService() {
     /** Clipboard / selection actions: ACTION_COPY / ACTION_PASTE / ACTION_CUT. */
     fun editAction(actionId: Int): Boolean {
         if (lock.isLocked) return false
+        // Termux has no accessibility paste; its own shortcut is Ctrl+Alt+V. (We can't read the
+        // clipboard and type it: Android only allows that to the focused app or the active IME.)
+        if (actionId == AccessibilityNodeInfo.ACTION_PASTE && isTermux()) {
+            return charCombo(setOf(Modifier.CTRL, Modifier.ALT), 'v')
+        }
         val ok = targetField()?.performAction(actionId) ?: false
         syncBuffer() // paste/cut change the field's text — re-read it
         return ok
@@ -335,6 +435,7 @@ class DeskPadA11yService : AccessibilityService() {
 
     companion object {
         private const val INVALID = -1
+        private const val TERMUX = "com.termux"
         private const val IME_ENTER_RETRY_MS = 180L
         private val SUBMIT_HINTS = listOf("send", "search", "go", "submit", "post", "reply", "return")
 
